@@ -2,8 +2,6 @@
 //  mousedemoApp.swift
 //  mousedemo
 //
-//  Created by Reed Boyer on 3/29/26.
-//
 
 import SwiftUI
 
@@ -17,17 +15,14 @@ struct mousedemoApp: App {
             ContentView()
                 .environment(appModel)
         }
+        .defaultSize(width: 420, height: 320)
 
         ImmersiveSpace(id: appModel.immersiveSpaceID) {
             ImmersiveView()
                 .environment(appModel)
-                .onAppear {
-                    appModel.immersiveSpaceState = .open
-                }
-                .onDisappear {
-                    appModel.immersiveSpaceState = .closed
-                }
+                .onAppear { appModel.immersiveSpaceState = .open }
+                .onDisappear { appModel.immersiveSpaceState = .closed }
         }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
-     }
+    }
 }
