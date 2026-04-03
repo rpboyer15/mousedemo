@@ -2,6 +2,12 @@
 //  AppModel.swift
 //  mousedemo
 //
+//  Implements the "Perspective Cursor" approach from:
+//  "Perspective and Geometry Approaches to Mouse Cursor Control in SAR"
+//  (Kim, Joshi, Vogel — CHI '23)
+//
+//  The controller stick adjusts the azimuth/elevation of a ray cast from
+//  the user's head. The cursor appears wherever that ray intersects a surface.
 
 import SwiftUI
 import RealityKit
@@ -11,72 +17,65 @@ import GameController
 @MainActor
 @Observable
 class AppModel {
-    let immersiveSpaceID = "ImmersiveSpace"
 
-    enum ImmersiveSpaceState {
-        case closed, inTransition, open
-    }
-
-    var immersiveSpaceState = ImmersiveSpaceState.closed
-
-    // MARK: - Table Geometry (meters)
-
-    /// The floor/table entity bounds — cursor is clamped to this area.
-    static let tableWidth: Float = 2.0
-    static let tableDepth: Float = 1.5
-    static let tableThickness: Float = 0.01
-    static let tableCenterX: Float = 0
-    static let tableCenterZ: Float = -1.5
-
-    static let tableMinX: Float = tableCenterX - tableWidth / 2
-    static let tableMaxX: Float = tableCenterX + tableWidth / 2
-    static let tableMinZ: Float = tableCenterZ - tableDepth / 2
-    static let tableMaxZ: Float = tableCenterZ + tableDepth / 2
+    var immersiveSpaceOpen = false
 
     // MARK: - Scene References
 
     var sceneRoot: Entity?
     var cursorEntity: ModelEntity?
-    var floorEntity: ModelEntity?
-    var unitEntities: [ModelEntity] = []
-    var selectionRectEntity: ModelEntity?
+    var rayVisualizerEntity: ModelEntity?
+    var surfaceEntities: [ModelEntity] = []
 
-    // MARK: - Selection
+    // MARK: - Perspective Cursor State
 
-    var selectedUnitIDs: Set<ObjectIdentifier> = []
-    var highlightedUnit: ModelEntity?
+    /// The locked cursor position and surface normal in world space.
+    /// Only updated when the stick is actively moving.
+    var cursorWorldPos: SIMD3<Float>? = nil
+    var cursorWorldNormal: SIMD3<Float> = SIMD3<Float>(0, 1, 0)
 
-    var selectedCount: Int { selectedUnitIDs.count }
-    var totalUnitCount: Int { unitEntities.count }
+    /// The aiming direction used when the stick is moving (world space).
+    /// Stored so we can continue rotating from where we left off.
+    var aimDirection: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
 
-    func isSelected(_ e: ModelEntity) -> Bool { selectedUnitIDs.contains(ObjectIdentifier(e)) }
+    /// Whether the aim direction has been initialized from the head pose.
+    var rayInitialized = false
 
-    // MARK: - Mouse State
+    /// How fast the stick rotates the ray (radians/sec at full deflection).
+    let rayRotationSpeed: Float = 1.2
+    let fineRotationSpeed: Float = 0.2
+    var fineMode = false
 
-    /// Accumulated yaw/pitch from mouse deltas (radians, world-space).
-    var accumulatedYaw: Float = 0
-    var accumulatedPitch: Float = -0.785  // ~45° down — aims at table center from ~1.5m height
+    /// Last known head transform from ARKit.
+    var headTransform: simd_float4x4 = matrix_identity_float4x4
+    var hasValidHeadPose = false
 
-    let mouseSensitivity: Float = 0.001
+    /// For HUD display: approximate azimuth/elevation for readout.
+    var rayAzimuth: Float = 0
+    var rayElevation: Float = 0
 
-    var isMouseDown = false
-    var dragStartFloorPos: SIMD3<Float>?
-    var currentCursorPos: SIMD3<Float> = .zero
+    /// Name of the surface the ray last hit (for HUD display).
+    var lastHitSurface: String = "---"
 
-    /// Whether GCMouse was detected (shown in HUD for debugging).
-    var mouseConnected = false
+    // MARK: - Controller State
+
+    var stickX: Float = 0
+    var stickY: Float = 0
+    var stickWasIdle = true   // tracks whether stick was idle last frame
+    var controllerConnected = false
 
     // MARK: - Tracking
 
+    private var gameLoopTask: Task<Void, Never>?
     private var arSession: ARKitSession?
     private var worldTracking: WorldTrackingProvider?
-    private var gameLoopTask: Task<Void, Never>?
-    private var mouseObservers: [Any] = []
+    private var controllerObservers: [Any] = []
 
     // MARK: - Lifecycle
 
     func startSession() {
-        setupMouseInput()
+        setupControllerInput()
+        startARKit()
         startGameLoop()
     }
 
@@ -86,276 +85,313 @@ class AppModel {
         arSession?.stop()
         arSession = nil
         worldTracking = nil
-        mouseObservers.removeAll()
+        controllerObservers.removeAll()
         resetState()
     }
 
     private func resetState() {
-        unitEntities.removeAll()
-        selectedUnitIDs.removeAll()
-        highlightedUnit = nil
-        accumulatedYaw = 0
-        accumulatedPitch = -0.45
-        isMouseDown = false
-        dragStartFloorPos = nil
-        mouseConnected = false
+        surfaceEntities.removeAll()
+        controllerConnected = false
+        stickX = 0
+        stickY = 0
+        cursorWorldPos = nil
+        cursorWorldNormal = SIMD3<Float>(0, 1, 0)
+        aimDirection = SIMD3<Float>(0, 0, -1)
+        rayInitialized = false
+        hasValidHeadPose = false
+        rayAzimuth = 0
+        rayElevation = 0
+        lastHitSurface = "---"
     }
 
-    // MARK: - Mouse Input (GCMouse)
+    // MARK: - ARKit (Head Tracking)
 
-    private func setupMouseInput() {
-        let connectObs = NotificationCenter.default.addObserver(
-            forName: .GCMouseDidConnect, object: nil, queue: .main
-        ) { [weak self] note in
-            if let mouse = note.object as? GCMouse {
-                Task { @MainActor in self?.configureMouse(mouse) }
+    private func startARKit() {
+        let session = ARKitSession()
+        let worldProvider = WorldTrackingProvider()
+        arSession = session
+        worldTracking = worldProvider
+
+        Task {
+            do {
+                try await session.run([worldProvider])
+                print("[ARKit] World tracking started")
+            } catch {
+                print("[ARKit] Failed to start: \(error)")
             }
         }
-        mouseObservers.append(connectObs)
+    }
+
+    private func updateHeadPose() {
+        guard let worldTracking else { return }
+        guard let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
+            return
+        }
+        headTransform = anchor.originFromAnchorTransform
+        hasValidHeadPose = true
+    }
+
+    // MARK: - Controller Input
+
+    private func setupControllerInput() {
+        let connectObs = NotificationCenter.default.addObserver(
+            forName: .GCControllerDidConnect, object: nil, queue: .main
+        ) { [weak self] note in
+            if let controller = note.object as? GCController {
+                Task { @MainActor in self?.configureController(controller) }
+            }
+        }
+        controllerObservers.append(connectObs)
 
         let disconnectObs = NotificationCenter.default.addObserver(
-            forName: .GCMouseDidDisconnect, object: nil, queue: .main
+            forName: .GCControllerDidDisconnect, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.mouseConnected = false }
+            Task { @MainActor in
+                print("[Controller] Disconnected")
+                self?.controllerConnected = false
+            }
         }
-        mouseObservers.append(disconnectObs)
+        controllerObservers.append(disconnectObs)
 
-        if let mouse = GCMouse.current {
-            configureMouse(mouse)
+        if let controller = GCController.controllers().first {
+            configureController(controller)
         }
     }
 
-    private func configureMouse(_ mouse: GCMouse) {
-        mouseConnected = true
+    private func configureController(_ controller: GCController) {
+        controllerConnected = true
+        print("[Controller] Connected: \(controller.productCategory) — vendor: \(controller.vendorName ?? "unknown")")
 
-        mouse.mouseInput?.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
+        guard let gamepad = controller.extendedGamepad else {
+            print("[Controller] No extended gamepad profile")
+            return
+        }
+
+        gamepad.leftThumbstick.valueChangedHandler = { [weak self] _, xValue, yValue in
+            Task { @MainActor [weak self] in
+                self?.stickX = xValue
+                self?.stickY = yValue
+            }
+        }
+
+        gamepad.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.accumulatedYaw -= deltaX * self.mouseSensitivity
-                self.accumulatedPitch = max(-1.4, min(0.1,
-                    self.accumulatedPitch + deltaY * self.mouseSensitivity
-                ))
+                print("[Button A] \(pressed ? "DOWN" : "UP")  hit: \(self.lastHitSurface)")
             }
         }
 
-        mouse.mouseInput?.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
+        // Right shoulder = fine aiming mode (hold)
+        gamepad.rightShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if pressed { self.handleMouseDown() } else { self.handleMouseUp() }
+                self?.fineMode = pressed
             }
         }
-    }
 
-    // MARK: - Click / Drag
-
-    private func handleMouseDown() {
-        isMouseDown = true
-        dragStartFloorPos = currentCursorPos
-    }
-
-    private func handleMouseUp() {
-        guard isMouseDown else { return }
-        isMouseDown = false
-
-        let dragDist: Float
-        if let start = dragStartFloorPos {
-            dragDist = length(currentCursorPos - start)
-        } else {
-            dragDist = 0
-        }
-
-        if dragDist < 0.03 {
-            if let unit = highlightedUnit {
-                toggleSelection(unit)
-            } else {
-                clearSelection()
-            }
-        } else if let start = dragStartFloorPos {
-            clearSelection()
-            let minX = min(start.x, currentCursorPos.x)
-            let maxX = max(start.x, currentCursorPos.x)
-            let minZ = min(start.z, currentCursorPos.z)
-            let maxZ = max(start.z, currentCursorPos.z)
-            for unit in unitEntities {
-                let pos = unit.position(relativeTo: nil)
-                if pos.x >= minX && pos.x <= maxX && pos.z >= minZ && pos.z <= maxZ {
-                    selectUnit(unit)
+        // B button resets ray to wherever you're currently looking
+        gamepad.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
+            if pressed {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.aimDirection = self.headForwardVector()
+                    let headPos = self.headPosition()
+                    if let (pos, normal, name) = self.raycastScene(origin: headPos, direction: self.aimDirection) {
+                        self.cursorWorldPos = pos
+                        self.cursorWorldNormal = normal
+                        self.lastHitSurface = name
+                    }
+                    print("[Button B] Ray reset to current head forward")
                 }
             }
         }
-
-        selectionRectEntity?.isEnabled = false
-        dragStartFloorPos = nil
     }
 
     // MARK: - Game Loop
 
     private func startGameLoop() {
         gameLoopTask = Task { [weak self] in
-            guard let self else { return }
-
-            let session = ARKitSession()
-            let tracking = WorldTrackingProvider()
-            do {
-                try await session.run([tracking])
-            } catch {
-                print("[WarTable] World tracking failed: \(error)")
-                return
-            }
-            self.arSession = session
-            self.worldTracking = tracking
-
+            var lastTime = CACurrentMediaTime()
             while !Task.isCancelled {
-                self.updateFrame()
+                let now = CACurrentMediaTime()
+                let dt = Float(now - lastTime)
+                lastTime = now
+
+                self?.updateFrame(dt: dt)
                 try? await Task.sleep(for: .milliseconds(16))
             }
         }
     }
 
-    private func updateFrame() {
-        guard let ray = computeRay() else { return }
-        performRaycast(origin: ray.origin, direction: ray.direction)
+    private func updateFrame(dt: Float) {
+        // 1. Update head pose from ARKit
+        updateHeadPose()
 
-        if isMouseDown, let start = dragStartFloorPos {
-            updateSelectionRect(from: start, to: currentCursorPos)
+        guard hasValidHeadPose else { return }
+
+        let headPos = headPosition()
+
+        // Initialize aim direction from head forward on first valid frame
+        if !rayInitialized {
+            aimDirection = headForwardVector()
+            rayInitialized = true
+            // Do an initial raycast to place the cursor
+            if let (pos, normal, name) = raycastScene(origin: headPos, direction: aimDirection) {
+                cursorWorldPos = pos
+                cursorWorldNormal = normal
+                lastHitSurface = name
+            }
+            print("[Ray] Initialized")
         }
+
+        // 2. Only move the cursor when the stick is active
+        let dx = abs(stickX) > 0.1 ? stickX : 0
+        let dy = abs(stickY) > 0.1 ? stickY : 0
+        let stickActive = dx != 0 || dy != 0
+
+        if stickActive {
+            // When stick starts moving after being idle, re-anchor the aim direction
+            // from the current head position toward the cursor's last known position.
+            // This prevents the cursor from jumping after the user moves their head.
+            if stickWasIdle, let cursorPos = cursorWorldPos {
+                let toCursor = cursorPos - headPos
+                if length(toCursor) > 0.01 {
+                    aimDirection = normalize(toCursor)
+                }
+            }
+
+            let headRight = headRightVector()
+            let headUp = headUpVector()
+            let speed = fineMode ? fineRotationSpeed : rayRotationSpeed
+
+            if dx != 0 {
+                aimDirection = rotateVector(
+                    aimDirection, around: headUp, by: -dx * speed * dt
+                )
+            }
+            if dy != 0 {
+                aimDirection = rotateVector(
+                    aimDirection, around: headRight, by: dy * speed * dt
+                )
+            }
+            aimDirection = normalize(aimDirection)
+
+            // Raycast from current head position along the aim direction
+            if let (pos, normal, name) = raycastScene(origin: headPos, direction: aimDirection) {
+                cursorWorldPos = pos
+                cursorWorldNormal = normal
+                lastHitSurface = name
+            }
+        }
+
+        stickWasIdle = !stickActive
+
+        // Update HUD readout
+        let headFwd = headForwardVector()
+        rayAzimuth = atan2(dot(aimDirection, headRightVector()), dot(aimDirection, headFwd))
+        rayElevation = asin(max(-1, min(1, dot(aimDirection, headUpVector()))))
+
+        // 3. Place cursor at its locked world position (doesn't move unless stick is active)
+        if let pos = cursorWorldPos {
+            cursorEntity?.position = pos + cursorWorldNormal * 0.002
+            cursorEntity?.isEnabled = true
+            orientCursor(normal: cursorWorldNormal)
+        }
+
+        // 4. Always draw the ray visualizer from the head to show where it's aiming
+        updateRayVisualizer(origin: headPos, direction: aimDirection)
     }
 
-    // MARK: - Ray Computation
+    // MARK: - Head Pose Helpers
 
-    private func computeRay() -> (origin: SIMD3<Float>, direction: SIMD3<Float>)? {
-        guard let anchor = worldTracking?.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
-            return nil
-        }
+    private func headPosition() -> SIMD3<Float> {
+        SIMD3<Float>(headTransform.columns.3.x, headTransform.columns.3.y, headTransform.columns.3.z)
+    }
 
-        let t = anchor.originFromAnchorTransform
-        let origin = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+    private func headForwardVector() -> SIMD3<Float> {
+        normalize(SIMD3<Float>(-headTransform.columns.2.x, -headTransform.columns.2.y, -headTransform.columns.2.z))
+    }
 
-        // World-space direction from accumulated mouse deltas
-        let baseForward = SIMD3<Float>(0, 0, -1)
-        let yawQ = simd_quatf(angle: accumulatedYaw, axis: SIMD3<Float>(0, 1, 0))
-        let pitchQ = simd_quatf(angle: accumulatedPitch, axis: SIMD3<Float>(1, 0, 0))
-        let direction = normalize(yawQ.act(pitchQ.act(baseForward)))
+    private func headRightVector() -> SIMD3<Float> {
+        normalize(SIMD3<Float>(headTransform.columns.0.x, headTransform.columns.0.y, headTransform.columns.0.z))
+    }
 
-        return (origin: origin, direction: direction)
+    private func headUpVector() -> SIMD3<Float> {
+        normalize(SIMD3<Float>(headTransform.columns.1.x, headTransform.columns.1.y, headTransform.columns.1.z))
+    }
+
+    /// Rodrigues' rotation: rotate vector v around unit axis k by angle theta.
+    private func rotateVector(_ v: SIMD3<Float>, around k: SIMD3<Float>, by theta: Float) -> SIMD3<Float> {
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        return v * cosT + cross(k, v) * sinT + k * dot(k, v) * (1 - cosT)
     }
 
     // MARK: - Raycasting
 
-    private func performRaycast(origin: SIMD3<Float>, direction: SIMD3<Float>) {
-        guard let scene = sceneRoot?.scene else { return }
+    /// Returns (position, normal, entityName) of the nearest hit, or nil.
+    private func raycastScene(origin: SIMD3<Float>, direction: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>, String)? {
+        guard let sceneRoot else { return nil }
 
-        let results = scene.raycast(
+        let results = sceneRoot.scene?.raycast(
             origin: origin,
             direction: direction,
-            length: 50,
+            length: 10.0,
             query: .nearest,
-            mask: .default,
+            mask: .all,
             relativeTo: nil
-        )
+        ) ?? []
 
-        var hitPos: SIMD3<Float>?
+        guard let hit = results.first else { return nil }
+        let name = hit.entity.name.isEmpty ? "unnamed" : hit.entity.name
+        return (hit.position, hit.normal, name)
+    }
 
-        if let hit = results.first {
-            hitPos = hit.position
+    // MARK: - Ray Visualizer
 
-            if let hitModel = hit.entity as? ModelEntity, hitModel.name.hasPrefix("unit_") {
-                setHighlight(hitModel)
-            } else {
-                clearHighlight()
-            }
+    private func updateRayVisualizer(origin: SIMD3<Float>, direction: SIMD3<Float>) {
+        guard let ray = rayVisualizerEntity, let cursorPos = cursorWorldPos else {
+            rayVisualizerEntity?.isEnabled = false
+            return
+        }
+        ray.isEnabled = true
+
+        // Draw from head to cursor position
+        let toTarget = cursorPos - origin
+        let rayLength = length(toTarget)
+        guard rayLength > 0.01 else { return }
+
+        let dir = normalize(toTarget)
+        let midpoint = origin + toTarget * 0.5
+        ray.position = midpoint
+        ray.scale = SIMD3<Float>(1, rayLength, 1)
+
+        // Orient cylinder's Y axis along the head-to-cursor direction
+        let up = SIMD3<Float>(0, 1, 0)
+        if abs(dot(dir, up)) > 0.999 {
+            ray.orientation = dir.y > 0
+                ? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                : simd_quatf(angle: .pi, axis: SIMD3<Float>(1, 0, 0))
         } else {
-            // Fallback: intersect Y=0 plane
-            if direction.y < -0.001 {
-                let param = -origin.y / direction.y
-                if param > 0 {
-                    hitPos = origin + direction * param
-                }
-            }
-            clearHighlight()
-        }
-
-        if var pos = hitPos {
-            // Clamp cursor to table bounds
-            pos.x = max(Self.tableMinX, min(Self.tableMaxX, pos.x))
-            pos.z = max(Self.tableMinZ, min(Self.tableMaxZ, pos.z))
-            pos.y = max(pos.y, Self.tableThickness / 2 + 0.003)
-
-            currentCursorPos = pos
-            cursorEntity?.position = pos
-            cursorEntity?.isEnabled = true
+            let axis = normalize(cross(up, dir))
+            let angle = acos(max(-1, min(1, dot(up, dir))))
+            ray.orientation = simd_quatf(angle: angle, axis: axis)
         }
     }
 
-    // MARK: - Highlight
-
-    private func setHighlight(_ entity: ModelEntity) {
-        if highlightedUnit === entity { return }
-        clearHighlight()
-        highlightedUnit = entity
-        entity.transform.scale = SIMD3<Float>(repeating: 1.25)
-
-        var mat = SimpleMaterial()
-        mat.color = .init(tint: isSelected(entity) ? .systemGreen : .systemYellow)
-        mat.metallic = .init(floatLiteral: 0.9)
-        mat.roughness = .init(floatLiteral: 0.2)
-        entity.model?.materials = [mat]
-    }
-
-    private func clearHighlight() {
-        guard let unit = highlightedUnit else { return }
-        highlightedUnit = nil
-        unit.transform.scale = SIMD3<Float>(repeating: 1.0)
-        applyUnitMaterial(unit)
-    }
-
-    // MARK: - Selection
-
-    func selectUnit(_ entity: ModelEntity) {
-        guard !isSelected(entity) else { return }
-        selectedUnitIDs.insert(ObjectIdentifier(entity))
-        applyUnitMaterial(entity)
-    }
-
-    func deselectUnit(_ entity: ModelEntity) {
-        selectedUnitIDs.remove(ObjectIdentifier(entity))
-        applyUnitMaterial(entity)
-    }
-
-    func toggleSelection(_ entity: ModelEntity) {
-        if isSelected(entity) { deselectUnit(entity) } else { selectUnit(entity) }
-    }
-
-    func clearSelection() {
-        for unit in unitEntities where isSelected(unit) { deselectUnit(unit) }
-    }
-
-    // MARK: - Selection Rectangle
-
-    private func updateSelectionRect(from start: SIMD3<Float>, to end: SIMD3<Float>) {
-        guard let rect = selectionRectEntity else { return }
-        let w = max(abs(end.x - start.x), 0.001)
-        let d = max(abs(end.z - start.z), 0.001)
-        let cx = (start.x + end.x) / 2
-        let cz = (start.z + end.z) / 2
-
-        var mat = UnlitMaterial()
-        mat.color = .init(tint: .systemGreen.withAlphaComponent(0.2))
-        rect.model = ModelComponent(
-            mesh: .generateBox(width: w, height: 0.003, depth: d),
-            materials: [mat]
-        )
-        rect.position = SIMD3<Float>(cx, Self.tableThickness / 2 + 0.002, cz)
-        rect.isEnabled = true
-    }
-
-    // MARK: - Materials
-
-    private func applyUnitMaterial(_ entity: ModelEntity) {
-        var mat = SimpleMaterial()
-        mat.color = .init(tint: isSelected(entity) ? .systemGreen : .systemBlue)
-        mat.metallic = .init(floatLiteral: 0.8)
-        mat.roughness = .init(floatLiteral: 0.3)
-        entity.model?.materials = [mat]
+    /// Orients the cursor disc so it lies flush against the surface.
+    private func orientCursor(normal: SIMD3<Float>) {
+        guard let cursor = cursorEntity else { return }
+        // The cylinder's natural up is Y. We want Y to align with the surface normal.
+        let up = SIMD3<Float>(0, 1, 0)
+        if abs(dot(normal, up)) > 0.999 {
+            // Normal is nearly vertical — no rotation needed (or 180° flip)
+            cursor.orientation = normal.y > 0
+                ? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                : simd_quatf(angle: .pi, axis: SIMD3<Float>(1, 0, 0))
+        } else {
+            let axis = normalize(cross(up, normal))
+            let angle = acos(max(-1, min(1, dot(up, normal))))
+            cursor.orientation = simd_quatf(angle: angle, axis: axis)
+        }
     }
 }

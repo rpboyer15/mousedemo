@@ -15,13 +15,11 @@ struct mousedemoApp: App {
             ContentView()
                 .environment(appModel)
         }
-        .defaultSize(width: 420, height: 320)
+        .defaultSize(width: 360, height: 200)
 
-        ImmersiveSpace(id: appModel.immersiveSpaceID) {
+        ImmersiveSpace(id: "ImmersiveSpace") {
             ImmersiveView()
                 .environment(appModel)
-                .onAppear { appModel.immersiveSpaceState = .open }
-                .onDisappear { appModel.immersiveSpaceState = .closed }
         }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
     }

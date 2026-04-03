@@ -13,70 +13,54 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("War Table")
-                .font(.largeTitle.bold())
-
-            if appModel.immersiveSpaceState == .open {
-                VStack(spacing: 10) {
-                    HStack(spacing: 12) {
-                        Text("\(appModel.selectedCount) / \(appModel.totalUnitCount) selected")
-                            .font(.title3)
-                            .monospacedDigit()
-
-                        Circle()
-                            .fill(appModel.mouseConnected ? Color.green : Color.red)
-                            .frame(width: 8, height: 8)
-                        Text(appModel.mouseConnected ? "Mouse connected" : "No mouse detected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Move mouse to aim 3D cursor", systemImage: "computermouse")
-                        Label("Click to select / deselect", systemImage: "cursorarrow.click")
-                        Label("Click + drag for box selection", systemImage: "rectangle.dashed")
-                        Label("Click floor to clear selection", systemImage: "xmark.circle")
-                    }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
+            if appModel.immersiveSpaceOpen {
+                // Active HUD
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(appModel.controllerConnected ? Color.green : Color.red)
+                        .frame(width: 8, height: 8)
+                    Text(appModel.controllerConnected ? "Controller OK" : "No Controller")
+                        .font(.caption.monospaced())
                 }
-            }
 
-            Button {
-                Task { @MainActor in
-                    switch appModel.immersiveSpaceState {
-                    case .open:
-                        appModel.immersiveSpaceState = .inTransition
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ray: az \(String(format: "%+.1f°", appModel.rayAzimuth * 180 / .pi))  el \(String(format: "%+.1f°", appModel.rayElevation * 180 / .pi))")
+                        .font(.caption.monospaced())
+                    Text("Hit: \(appModel.lastHitSurface)")
+                        .font(.caption.monospaced())
+                }
+
+                Button("Leave") {
+                    Task {
                         await dismissImmersiveSpace()
-                    case .closed:
-                        appModel.immersiveSpaceState = .inTransition
-                        switch await openImmersiveSpace(id: appModel.immersiveSpaceID) {
-                        case .opened: break
-                        case .userCancelled, .error: fallthrough
-                        @unknown default:
-                            appModel.immersiveSpaceState = .closed
-                        }
-                    case .inTransition:
-                        break
+                        appModel.immersiveSpaceOpen = false
                     }
                 }
-            } label: {
-                Text(appModel.immersiveSpaceState == .open ? "Leave War Table" : "Enter War Table")
-                    .font(.title3.weight(.semibold))
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
-            }
-            .disabled(appModel.immersiveSpaceState == .inTransition)
-        }
-        .padding(24)
-    }
-}
+                .buttonStyle(.borderless)
+            } else {
+                Text("Perspective Cursor")
+                    .font(.title2.bold())
 
-#Preview(windowStyle: .automatic) {
-    ContentView()
-        .environment(AppModel())
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Left stick aims the cursor ray", systemImage: "gamecontroller")
+                    Label("Ray casts from your head position", systemImage: "eye")
+                    Label("A button to select", systemImage: "a.circle")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                Button("Enter") {
+                    Task {
+                        switch await openImmersiveSpace(id: "ImmersiveSpace") {
+                        case .opened:
+                            appModel.immersiveSpaceOpen = true
+                        default:
+                            appModel.immersiveSpaceOpen = false
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+    }
 }
